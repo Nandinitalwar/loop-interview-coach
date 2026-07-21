@@ -1,5 +1,17 @@
 # Loop — interview coach MVP
 
+## Technologies
+
+- React + TypeScript + Vite for the browser app
+- Node.js HTTP server with Vite middleware
+- SQLite via Node's built-in `node:sqlite` for accounts and progress
+- Docker execution with network isolation and resource limits for code runners
+- Mem0 for optional long-term coaching memory
+- OpenRouter free-model routing (with Gemini/OpenAI adapters)
+- Twilio for opt-in SMS reminders
+- Browser MediaRecorder, screen capture, and Web Speech APIs
+- Hourly GitHub, Stack Overflow, Hacker News, Reddit, X, and search discovery collectors
+
 Loop is a browser-first prototype for longitudinal coding-interview preparation. It combines a target-company onboarding flow, a short diagnostic, a NeetCode-aligned topic map, spreadsheet-style mistake tracking, spaced reviews, a 25/5 focus timer, opt-in screen capture, and spoken-reasoning transcription.
 
 ## Run locally
@@ -10,6 +22,19 @@ npm run dev
 ```
 
 Open `http://localhost:5173` in Chrome. Screen capture uses the browser's `getDisplayMedia` permission dialog, and speech transcription uses Chrome's Web Speech API when available.
+
+## Host publicly
+
+The simplest free deployment is Render or Koyeb. Create a new Web Service from this repository, choose **Docker**, expose port `5173`, and set the start command to `node server.mjs`. Render's free service may sleep when idle; Koyeb provides one free web service. Add a persistent database volume or managed SQLite-compatible storage for production.
+
+For any Docker host:
+
+```bash
+docker build -t loop .
+docker run -p 5173:5173 --env-file .env loop
+```
+
+Set these server-side environment variables for hosted features: `OPENROUTER_API_KEY`, `OPENROUTER_MODEL=openrouter/free`, `MEM0_API_KEY`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER`. Never put API keys in the frontend or commit them to GitHub.
 
 Accounts and progress are stored in the local SQLite database at `.loop-data/loop.sqlite`. Signup requires a username, email, and an eight-character minimum password. Ask Loop supports `GEMINI_API_KEY` (Gemini 2.0 Flash), `OPENROUTER_API_KEY` with the free `meta-llama/llama-3.1-8b-instruct:free` model, or `OPENAI_API_KEY`; without either, it uses the repository-backed local summary. Follow-up conversation context is sent with each request.
 

@@ -67,7 +67,7 @@ async function askLoop(body) {
     return { answer: `I don't have a verified ${requestedCompany} question in the repository yet. The collector will keep checking configured sources.`, source: 'repository' }
   }
   const fallback = fallbackAsk(body)
-  const provider = process.env.GEMINI_API_KEY ? { kind: 'gemini', key: process.env.GEMINI_API_KEY, model: process.env.GEMINI_MODEL || 'gemini-2.0-flash' } : process.env.OPENROUTER_API_KEY ? { kind: 'openrouter', url: 'https://openrouter.ai/api/v1/chat/completions', key: process.env.OPENROUTER_API_KEY, model: process.env.OPENROUTER_MODEL || 'meta-llama/llama-3.1-8b-instruct:free' } : process.env.OPENAI_API_KEY ? { kind: 'openai', url: 'https://api.openai.com/v1/responses', key: process.env.OPENAI_API_KEY, model: process.env.OPENAI_MODEL || 'gpt-5-mini' } : null
+  const provider = process.env.GEMINI_API_KEY ? { kind: 'gemini', key: process.env.GEMINI_API_KEY, model: process.env.GEMINI_MODEL || 'gemini-2.0-flash' } : process.env.OPENROUTER_API_KEY ? { kind: 'openrouter', url: 'https://openrouter.ai/api/v1/chat/completions', key: process.env.OPENROUTER_API_KEY, model: process.env.OPENROUTER_MODEL || 'openrouter/free' } : process.env.OPENAI_API_KEY ? { kind: 'openai', url: 'https://api.openai.com/v1/responses', key: process.env.OPENAI_API_KEY, model: process.env.OPENAI_MODEL || 'gpt-5-mini' } : null
   if (!provider) return { answer: fallback, source: 'local' }
   const conversation = (body.conversation || []).slice(-8)
   const context = { question: body.question, conversation, profile: body.profile, reviews: body.reviews, topics: body.topics, repository: repository.slice(0, 40) }
