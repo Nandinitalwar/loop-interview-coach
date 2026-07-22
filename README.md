@@ -14,6 +14,10 @@
 
 Loop is a browser-first prototype for longitudinal coding-interview preparation. It combines a target-company onboarding flow, a short diagnostic, a NeetCode-aligned topic map, spreadsheet-style mistake tracking, spaced reviews, a 25/5 focus timer, opt-in screen capture, and spoken-reasoning transcription.
 
+## Demo screenshot
+
+![Loop Ask Loop conversation](screenshots/ask-loop-conversation.png)
+
 ## Run locally
 
 ```bash
