@@ -25,6 +25,8 @@ npm install
 npm run dev
 ```
 
+Node.js 22 or newer is required (`node:sqlite`).
+
 Open `http://localhost:5173` in Chrome. Screen capture uses the browser's `getDisplayMedia` permission dialog, and speech transcription uses Chrome's Web Speech API when available.
 
 ## Host publicly
@@ -39,6 +41,8 @@ docker run -p 5173:5173 --env-file .env loop
 ```
 
 Set these server-side environment variables for hosted features: `OPENROUTER_API_KEY`, `OPENROUTER_MODEL=openrouter/free`, `MEM0_API_KEY`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER`. Never put API keys in the frontend or commit them to GitHub.
+
+Every API route except signup, login, logout, and the password-reset pair requires a `Authorization: Bearer <session token>` header, and each route is rate limited per account (per IP for the auth routes). With `NODE_ENV=production` the server serves the built `dist/` bundle instead of the Vite dev middleware, so run `npm run build` before starting it in production. Password reset tokens are only returned in the HTTP response in development; in production the token is issued but withheld (set `LOOP_LOG_RESET_TOKENS=true` to print it to the server log until an email provider is wired up). Reminder SMS is always sent to the phone number saved on the authenticated account, never to a number supplied in the request.
 
 Accounts and progress are stored in the local SQLite database at `.loop-data/loop.sqlite`. Signup requires a username, email, and an eight-character minimum password. Ask Loop supports `GEMINI_API_KEY` (Gemini 2.0 Flash), `OPENROUTER_API_KEY` with the free `meta-llama/llama-3.1-8b-instruct:free` model, or `OPENAI_API_KEY`; without either, it uses the repository-backed local summary. Follow-up conversation context is sent with each request.
 

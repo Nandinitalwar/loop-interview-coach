@@ -112,6 +112,11 @@ function Pill({ children, tone = 'neutral' }: { children: React.ReactNode; tone?
 
 type AuthUser = { id: number; username: string; email: string; profile: Profile | null; reviews: ReviewItem[] | null; topics: Topic[] | null }
 
+function authHeaders(): Record<string, string> {
+  const token = window.localStorage.getItem('loop-auth-token')
+  return token ? { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` } : { 'Content-Type': 'application/json' }
+}
+
 function AuthGate({ onAuthenticated }: { onAuthenticated: (user: AuthUser, token: string) => void }) {
   const [mode, setMode] = useState<'login' | 'signup' | 'forgot' | 'reset'>('signup')
   const [username, setUsername] = useState('')
@@ -131,6 +136,8 @@ function AuthGate({ onAuthenticated }: { onAuthenticated: (user: AuthUser, token
         const data = await response.json()
         if (!response.ok) throw new Error(data.error || 'Could not request reset.')
         setResetToken(data.resetToken || '')
+        setMode('reset')
+        setError(data.resetToken ? '' : 'If that email has an account, a reset token was created. Paste the token you received.')
         return
       }
       if (mode === 'reset') {
@@ -150,7 +157,7 @@ function AuthGate({ onAuthenticated }: { onAuthenticated: (user: AuthUser, token
     }
   }
 
-  return <div className="auth-shell"><header className="simple-header"><Logo /></header><main className="auth-card"><span className="eyebrow">{mode === 'signup' ? 'Create your Loop' : mode === 'forgot' ? 'Reset password' : mode === 'reset' ? 'Choose a new password' : 'Welcome back'}</span><h1>{mode === 'signup' ? 'Build a practice habit that remembers.' : mode === 'forgot' ? 'Forgot your password?' : mode === 'reset' ? 'Set a new password.' : 'Continue your practice.'}</h1><p>{mode === 'signup' ? 'Your problems, notes, sessions, and progress will follow you across devices.' : mode === 'forgot' ? 'Enter your email to create a reset link.' : mode === 'reset' ? 'Use the reset token from the previous step.' : 'Sign in to pick up where your interview plan left off.'}</p><form onSubmit={submit}>{mode === 'signup' && <label>Username<input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" placeholder="Nandini" /></label>}<label>Email<input value={email} onChange={(event) => setEmail(event.target.value)} type="email" autoComplete="email" placeholder="you@example.com" /></label>{mode !== 'forgot' && <label>Password<input value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} placeholder="At least 8 characters" /></label>}{error && <div className="auth-error">{error}</div>}{resetToken && mode === 'forgot' && <div className="auth-error">Reset token generated. <button type="button" className="auth-switch" onClick={() => setMode('reset')}>Continue to reset</button></div>}<button className="primary-button wide" disabled={busy}>{busy ? 'Saving…' : mode === 'signup' ? 'Create account' : mode === 'forgot' ? 'Create reset link' : mode === 'reset' ? 'Update password' : 'Sign in'} <ArrowRight size={16} /></button></form>{mode === 'login' && <button className="auth-switch" onClick={() => { setMode('forgot'); setError('') }}>Forgot password?</button>}<button className="auth-switch" onClick={() => { setMode(mode === 'signup' || mode === 'forgot' || mode === 'reset' ? 'login' : 'signup'); setError(''); setResetToken('') }}>{mode === 'signup' ? 'Already have an account? Sign in' : 'New to Loop? Create an account'}</button></main></div>
+  return <div className="auth-shell"><header className="simple-header"><Logo /></header><main className="auth-card"><span className="eyebrow">{mode === 'signup' ? 'Create your Loop' : mode === 'forgot' ? 'Reset password' : mode === 'reset' ? 'Choose a new password' : 'Welcome back'}</span><h1>{mode === 'signup' ? 'Build a practice habit that remembers.' : mode === 'forgot' ? 'Forgot your password?' : mode === 'reset' ? 'Set a new password.' : 'Continue your practice.'}</h1><p>{mode === 'signup' ? 'Your problems, notes, sessions, and progress will follow you across devices.' : mode === 'forgot' ? 'Enter your email to create a reset link.' : mode === 'reset' ? 'Use the reset token from the previous step.' : 'Sign in to pick up where your interview plan left off.'}</p><form onSubmit={submit}>{mode === 'signup' && <label>Username<input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" placeholder="Nandini" /></label>}<label>Email<input value={email} onChange={(event) => setEmail(event.target.value)} type="email" autoComplete="email" placeholder="you@example.com" /></label>{mode === 'reset' && <label>Reset token<input value={resetToken} onChange={(event) => setResetToken(event.target.value)} placeholder="Paste your reset token" /></label>}{mode !== 'forgot' && <label>Password<input value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} placeholder="At least 8 characters" /></label>}{error && <div className="auth-error">{error}</div>}<button className="primary-button wide" disabled={busy}>{busy ? 'Saving…' : mode === 'signup' ? 'Create account' : mode === 'forgot' ? 'Create reset link' : mode === 'reset' ? 'Update password' : 'Sign in'} <ArrowRight size={16} /></button></form>{mode === 'login' && <button className="auth-switch" onClick={() => { setMode('forgot'); setError('') }}>Forgot password?</button>}<button className="auth-switch" onClick={() => { setMode(mode === 'signup' || mode === 'forgot' || mode === 'reset' ? 'login' : 'signup'); setError(''); setResetToken('') }}>{mode === 'signup' ? 'Already have an account? Sign in' : 'New to Loop? Create an account'}</button></main></div>
 }
 
 function AskLoop({ profile, reviewItems, topics }: { profile: Profile; reviewItems: ReviewItem[]; topics: Topic[] }) {
@@ -164,7 +171,7 @@ function AskLoop({ profile, reviewItems, topics }: { profile: Profile; reviewIte
     if (!question.trim()) return
     setAsking(true)
     try {
-      const response = await fetch('/api/ask-loop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, profile, reviews: reviewItems, topics }) })
+      const response = await fetch('/api/ask-loop', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ question, profile, reviews: reviewItems, topics }) })
       const data = await response.json()
       setAnswer(data.answer || 'I could not find a recommendation yet.')
       setSource(data.source || 'local')
@@ -299,7 +306,7 @@ function Diagnostic({ profile, onFinish }: { profile: Profile; onFinish: (scores
     try {
       const response = await fetch('/api/run-diagnostic', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(),
         body: JSON.stringify({ language: profile.language, problemId: index === 0 ? 'two-sum' : 'contains-duplicate', code }),
       })
       const result = await response.json()
@@ -362,7 +369,7 @@ function Sidebar({ active, onNavigate, dueCount = 0 }: { active: Screen; onNavig
         <button className={active === 'chat' ? 'active' : ''} onClick={() => onNavigate('chat')}><MessageCircle size={18} /> Ask Loop</button>
       </nav>
       <div className="sidebar-bottom">
-        <button className="profile-button" onClick={() => { window.localStorage.removeItem('loop-auth-token'); window.location.reload() }}><span>{(identity.username || 'Nandini').slice(0, 2).toUpperCase()}</span><p><strong>{identity.username || 'Nandini'}</strong><small>{identity.email || 'Interview plan'}</small></p><ChevronRight size={16} /></button>
+        <button className="profile-button" onClick={() => { void fetch('/api/auth/logout', { method: 'POST', headers: authHeaders() }).finally(() => { window.localStorage.removeItem('loop-auth-token'); window.location.reload() }) }}><span>{(identity.username || 'Nandini').slice(0, 2).toUpperCase()}</span><p><strong>{identity.username || 'Nandini'}</strong><small>{identity.email || 'Interview plan'}</small></p><ChevronRight size={16} /></button>
       </div>
     </aside>
   )
@@ -375,7 +382,7 @@ function LoopChat({ profile, reviewItems, topics, onNavigate }: { profile: Profi
   const send = async (event: React.FormEvent) => {
     event.preventDefault(); if (!input.trim() || busy) return
     const question = input.trim(); setInput(''); setMessages((items) => [...items, { role: 'user', text: question }]); setBusy(true)
-    try { const response = await fetch('/api/ask-loop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, profile, reviews: reviewItems, topics, conversation: messages.slice(-8) }) }); const data = await response.json(); setMessages((items) => [...items, { role: 'loop', text: data.answer || 'I could not answer that yet.' }]) } finally { setBusy(false) }
+    try { const response = await fetch('/api/ask-loop', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ question, profile, reviews: reviewItems, topics, conversation: messages.slice(-8) }) }); const data = await response.json(); setMessages((items) => [...items, { role: 'loop', text: data.answer || 'I could not answer that yet.' }]) } finally { setBusy(false) }
   }
   return <div className="app-shell"><Sidebar active="chat" onNavigate={onNavigate} dueCount={reviewItems.filter((item) => item.due === 'Today' || item.due === 'Overdue').length} /><main className="dashboard-main chat-main"><header className="page-header"><div><span className="eyebrow">Practice companion</span><h1>Ask Loop</h1><p>Ask follow-up questions about your plan, mistakes, companies, or the problem repository.</p></div></header><section className="chat-card"><div className="chat-messages">{messages.length === 0 && <p className="hint-empty">Try: “I only have 15 minutes—what should I do?” then ask “why that problem?”</p>}{messages.map((message, index) => <div key={index} className={`chat-message ${message.role}`}><span>{message.role === 'loop' ? 'LOOP' : 'YOU'}</span><p>{message.text}</p></div>)}</div><form className="chat-form" onSubmit={send}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Ask a follow-up…" /><button className="primary-button" disabled={busy}>{busy ? 'Thinking…' : 'Send'}</button></form></section></main></div>
 }
@@ -639,7 +646,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
     setRunningCode(true)
     setTestResult(null)
     try {
-      const response = await fetch('/api/run-diagnostic', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language: 'Java', problemId, code }) })
+      const response = await fetch('/api/run-diagnostic', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ language: 'Java', problemId, code }) })
       const result = await response.json()
       setTestResult({ passed: result.passed ?? 0, total: result.total ?? 6, error: result.error ?? null, details: result.details ?? [] })
     } catch {
@@ -656,7 +663,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
     setHintInput('')
     setAskingHint(true)
     try {
-      const response = await fetch('/api/hint', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ problem: selectedProblem, code, testResult, messages: hintMessages }) })
+      const response = await fetch('/api/hint', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ problem: selectedProblem, code, testResult, messages: hintMessages }) })
       const result = await response.json()
       setHintMessages((messages) => [...messages, { role: 'loop', text: result.answer || 'Trace the smallest failing example and name the invariant.' }])
     } finally {
@@ -899,7 +906,7 @@ export default function App() {
   const syncAccount = (nextProfile: Profile, nextReviews = reviewItems, nextTopics = topics) => {
     const token = window.localStorage.getItem('loop-auth-token')
     if (!token) return
-    void fetch('/api/auth/sync', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ profile: nextProfile, reviews: nextReviews, topics: nextTopics }) })
+    void fetch('/api/auth/sync', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ profile: nextProfile, reviews: nextReviews, topics: nextTopics }) })
   }
 
   const authenticated = (user: AuthUser, token: string) => {
