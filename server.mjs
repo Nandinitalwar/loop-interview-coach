@@ -1,6 +1,6 @@
 import http from 'node:http'
 import { spawn } from 'node:child_process'
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { randomBytes, scryptSync } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
@@ -8,6 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createServer as createViteServer } from 'vite'
 import { getProblemCollectorSnapshot, runProblemCollector, startProblemCollector } from './problem-collector.mjs'
+import { hashPassword, jsonResponse, readJson, requestOpenAiResponses, verifyPassword } from './lib/server-utils.mjs'
 
 const host = '127.0.0.1'
 const port = 5173
@@ -16,12 +17,6 @@ const dataDirectory = path.join(process.cwd(), '.loop-data')
 mkdirSync(dataDirectory, { recursive: true })
 const authDb = new DatabaseSync(path.join(dataDirectory, 'loop.sqlite'))
 authDb.exec(`CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, password_salt TEXT NOT NULL, profile_json TEXT, reviews_json TEXT, topics_json TEXT, created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at TEXT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id)); CREATE TABLE IF NOT EXISTS password_resets (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at TEXT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id));`)
-
-function jsonResponse(res, status, body) {
-  res.statusCode = status
-  res.setHeader('Content-Type', 'application/json')
-  res.end(JSON.stringify(body))
-}
 
 function hashToken(token) {
   return scryptSync(token, 'loop-session-token', 32).toString('hex')
@@ -89,10 +84,11 @@ async function askLoop(body) {
     return { answer: fallback, source: 'local' }
   }
   try {
-    const response = await fetch('https://api.openai.com/v1/responses', { method: 'POST', headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.OPENAI_MODEL || 'gpt-5-mini', input: [{ role: 'system', content: 'You are Loop, a concise interview-prep coach. Use only the supplied progress data. Recommend one concrete next action and explain why. Never invent test results.' }, { role: 'user', content: JSON.stringify({ question: body.question, profile: body.profile, reviews: (body.reviews || []).slice(0, 20), topics: (body.topics || []).slice(0, 18) }) }], max_output_tokens: 220 }) })
-    const data = await response.json()
-    const answer = data.output_text || data.output?.flatMap((item) => item.content || []).map((part) => part.text || '').join('').trim()
-    if (response.ok && answer) return { answer, source: 'llm' }
+    const answer = await requestOpenAiResponses([
+      { role: 'system', content: 'You are Loop, a concise interview-prep coach. Use only the supplied progress data. Recommend one concrete next action and explain why. Never invent test results.' },
+      { role: 'user', content: JSON.stringify({ question: body.question, profile: body.profile, reviews: (body.reviews || []).slice(0, 20), topics: (body.topics || []).slice(0, 18) }) },
+    ], 220)
+    if (answer) return { answer, source: 'llm' }
   } catch {
     // The local answer keeps the product usable when the model is unavailable.
   }
@@ -130,10 +126,11 @@ async function hintLoop(body) {
   const fallback = fallbackHint(body)
   if (!process.env.OPENAI_API_KEY) return { answer: fallback, source: 'local' }
   try {
-    const response = await fetch('https://api.openai.com/v1/responses', { method: 'POST', headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.OPENAI_MODEL || 'gpt-5-mini', input: [{ role: 'system', content: 'You are a Socratic coding-interview hint coach. Give exactly one concise hint, never the full solution, and use the current code and test result. Increase specificity only when the student asks again.' }, { role: 'user', content: JSON.stringify({ problem: body.problem, code: String(body.code || '').slice(0, 12000), testResult: body.testResult, messages: (body.messages || []).slice(-6) }) }], max_output_tokens: 180 }) })
-    const data = await response.json()
-    const answer = data.output_text || data.output?.flatMap((item) => item.content || []).map((part) => part.text || '').join('').trim()
-    if (response.ok && answer) return { answer, source: 'llm' }
+    const answer = await requestOpenAiResponses([
+      { role: 'system', content: 'You are a Socratic coding-interview hint coach. Give exactly one concise hint, never the full solution, and use the current code and test result. Increase specificity only when the student asks again.' },
+      { role: 'user', content: JSON.stringify({ problem: body.problem, code: String(body.code || '').slice(0, 12000), testResult: body.testResult, messages: (body.messages || []).slice(-6) }) },
+    ], 180)
+    if (answer) return { answer, source: 'llm' }
   } catch {
     // Fall back to a deterministic Socratic hint when the model is unavailable.
   }
@@ -338,15 +335,6 @@ async function executeDiagnostic({ language, problemId, code }) {
   }
 }
 
-async function readJson(req) {
-  let body = ''
-  for await (const chunk of req) {
-    body += chunk
-    if (body.length > 1_000_000) throw new Error('Request is too large.')
-  }
-  return JSON.parse(body)
-}
-
 const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' })
 const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && (req.url === '/api/auth/signup' || req.url === '/api/auth/login')) {
@@ -358,8 +346,7 @@ const server = http.createServer(async (req, res) => {
       if (!email.includes('@') || password.length < 8 || (req.url.endsWith('signup') && username.length < 2)) return jsonResponse(res, 400, { error: 'Use a valid email, a username, and a password with at least 8 characters.' })
       let user
       if (req.url.endsWith('signup')) {
-        const salt = randomBytes(16).toString('hex')
-        const hash = scryptSync(password, salt, 64).toString('hex')
+        const { salt, hash } = hashPassword(password)
         try {
           const result = authDb.prepare('INSERT INTO users (username, email, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)').run(username, email, hash, salt, new Date().toISOString())
           user = authDb.prepare('SELECT * FROM users WHERE id = ?').get(Number(result.lastInsertRowid))
@@ -369,9 +356,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         user = authDb.prepare('SELECT * FROM users WHERE email = ?').get(email)
         if (!user) return jsonResponse(res, 401, { error: 'Email or password is incorrect.' })
-        const expected = Buffer.from(user.password_hash, 'hex')
-        const actual = scryptSync(password, user.password_salt, 64)
-        if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return jsonResponse(res, 401, { error: 'Email or password is incorrect.' })
+        if (!verifyPassword(password, user.password_hash, user.password_salt)) return jsonResponse(res, 401, { error: 'Email or password is incorrect.' })
       }
       return jsonResponse(res, 200, { token: createSession(user.id), user: publicUser(user) })
     } catch (error) {
@@ -394,8 +379,8 @@ const server = http.createServer(async (req, res) => {
     if (password.length < 8) return jsonResponse(res, 400, { error: 'Password must be at least 8 characters.' })
     const reset = authDb.prepare('SELECT * FROM password_resets WHERE token_hash = ? AND expires_at > ?').get(hashToken(token), new Date().toISOString())
     if (!reset) return jsonResponse(res, 400, { error: 'This reset link is invalid or expired.' })
-    const salt = randomBytes(16).toString('hex')
-    authDb.prepare('UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?').run(scryptSync(password, salt, 64).toString('hex'), salt, reset.user_id)
+    const { salt, hash } = hashPassword(password)
+    authDb.prepare('UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?').run(hash, salt, reset.user_id)
     authDb.prepare('DELETE FROM password_resets WHERE token_hash = ?').run(hashToken(token))
     return jsonResponse(res, 200, { ok: true })
   }
@@ -437,9 +422,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (req.method === 'GET' && req.url === '/api/problem-discovery') {
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(getProblemCollectorSnapshot()))
-    return
+    return jsonResponse(res, 200, getProblemCollectorSnapshot())
   }
   if (req.method === 'GET' && req.url.startsWith('/api/problem-repository')) {
     const query = new URL(req.url, `http://${host}:${port}`).searchParams.get('q')?.toLowerCase() || ''
@@ -448,21 +431,14 @@ const server = http.createServer(async (req, res) => {
     return jsonResponse(res, 200, { results, lastRun: getProblemCollectorSnapshot().lastRun, nextRun: getProblemCollectorSnapshot().nextRun })
   }
   if (req.method === 'POST' && req.url === '/api/problem-discovery/run') {
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(await runProblemCollector()))
-    return
+    return jsonResponse(res, 200, await runProblemCollector())
   }
   if (req.method === 'POST' && req.url === '/api/run-diagnostic') {
-    res.setHeader('Content-Type', 'application/json')
     try {
-      const result = await executeDiagnostic(await readJson(req))
-      res.statusCode = 200
-      res.end(JSON.stringify(result))
+      return jsonResponse(res, 200, await executeDiagnostic(await readJson(req)))
     } catch (error) {
-      res.statusCode = 400
-      res.end(JSON.stringify({ error: error instanceof Error ? error.message : 'Runner failed.' }))
+      return jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Runner failed.' })
     }
-    return
   }
   vite.middlewares(req, res, () => undefined)
 })
