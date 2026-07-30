@@ -23,6 +23,8 @@ import {
   X,
 } from 'lucide-react'
 import { companies, diagnosticQuestions, reviews, roadmap, type ReviewItem, type Topic } from './data'
+import { postJson, postJsonChecked } from './lib/api'
+import { readFocusMinutes, readStoredJson, storageKeys, writeFocusMinutes, writeStoredJson } from './lib/storage'
 
 type Screen = 'auth' | 'onboarding' | 'diagnostic' | 'dashboard' | 'roadmap' | 'reviews' | 'practice' | 'chat'
 type ReviewRating = 'again' | 'hard' | 'good' | 'easy'
@@ -127,21 +129,15 @@ function AuthGate({ onAuthenticated }: { onAuthenticated: (user: AuthUser, token
     setError('')
     try {
       if (mode === 'forgot') {
-        const response = await fetch('/api/auth/request-reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email }) })
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.error || 'Could not request reset.')
+        const data = await postJsonChecked<{ resetToken?: string }>('/api/auth/request-reset', { email }, 'Could not request reset.')
         setResetToken(data.resetToken || '')
         return
       }
       if (mode === 'reset') {
-        const response = await fetch('/api/auth/reset-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: resetToken, password }) })
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.error || 'Could not reset password.')
+        await postJsonChecked('/api/auth/reset-password', { token: resetToken, password }, 'Could not reset password.')
         setMode('login'); setPassword(''); setError('Password updated. Sign in with your new password.'); return
       }
-      const response = await fetch(`/api/auth/${mode}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, email, password }) })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error || 'Could not sign in.')
+      const data = await postJsonChecked<{ user: AuthUser; token: string }>(`/api/auth/${mode}`, { username, email, password }, 'Could not sign in.')
       onAuthenticated(data.user, data.token)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not sign in.')
@@ -164,8 +160,7 @@ function AskLoop({ profile, reviewItems, topics }: { profile: Profile; reviewIte
     if (!question.trim()) return
     setAsking(true)
     try {
-      const response = await fetch('/api/ask-loop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, profile, reviews: reviewItems, topics }) })
-      const data = await response.json()
+      const data = await postJson<{ answer?: string; source?: 'local' | 'llm' }>('/api/ask-loop', { question, profile, reviews: reviewItems, topics })
       setAnswer(data.answer || 'I could not find a recommendation yet.')
       setSource(data.source || 'local')
     } finally {
@@ -297,12 +292,7 @@ function Diagnostic({ profile, onFinish }: { profile: Profile; onFinish: (scores
     setRunningTests(true)
     setTestResult(null)
     try {
-      const response = await fetch('/api/run-diagnostic', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language: profile.language, problemId: index === 0 ? 'two-sum' : 'contains-duplicate', code }),
-      })
-      const result = await response.json()
+      const result = await postJson<Partial<TestResult>>('/api/run-diagnostic', { language: profile.language, problemId: index === 0 ? 'two-sum' : 'contains-duplicate', code })
       setTestResult({ passed: result.passed ?? 0, total: result.total ?? 6, error: result.error ?? null, details: result.details ?? [] })
     } catch {
       setTestResult({ passed: 0, total: 6, error: 'The local runner is unavailable. Restart with npm run dev.', details: [] })
@@ -351,8 +341,7 @@ function Diagnostic({ profile, onFinish }: { profile: Profile; onFinish: (scores
 }
 
 function Sidebar({ active, onNavigate, dueCount = 0 }: { active: Screen; onNavigate: (screen: Screen) => void; dueCount?: number }) {
-  const storedProfile = window.localStorage.getItem('loop-profile')
-  const identity = storedProfile ? JSON.parse(storedProfile) as Profile : defaultProfile
+  const identity = readStoredJson<Profile>(storageKeys.profile, defaultProfile)
   return (
     <aside className="sidebar">
       <Logo />
@@ -362,7 +351,7 @@ function Sidebar({ active, onNavigate, dueCount = 0 }: { active: Screen; onNavig
         <button className={active === 'chat' ? 'active' : ''} onClick={() => onNavigate('chat')}><MessageCircle size={18} /> Ask Loop</button>
       </nav>
       <div className="sidebar-bottom">
-        <button className="profile-button" onClick={() => { window.localStorage.removeItem('loop-auth-token'); window.location.reload() }}><span>{(identity.username || 'Nandini').slice(0, 2).toUpperCase()}</span><p><strong>{identity.username || 'Nandini'}</strong><small>{identity.email || 'Interview plan'}</small></p><ChevronRight size={16} /></button>
+        <button className="profile-button" onClick={() => { window.localStorage.removeItem(storageKeys.authToken); window.location.reload() }}><span>{(identity.username || 'Nandini').slice(0, 2).toUpperCase()}</span><p><strong>{identity.username || 'Nandini'}</strong><small>{identity.email || 'Interview plan'}</small></p><ChevronRight size={16} /></button>
       </div>
     </aside>
   )
@@ -375,7 +364,7 @@ function LoopChat({ profile, reviewItems, topics, onNavigate }: { profile: Profi
   const send = async (event: React.FormEvent) => {
     event.preventDefault(); if (!input.trim() || busy) return
     const question = input.trim(); setInput(''); setMessages((items) => [...items, { role: 'user', text: question }]); setBusy(true)
-    try { const response = await fetch('/api/ask-loop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, profile, reviews: reviewItems, topics, conversation: messages.slice(-8) }) }); const data = await response.json(); setMessages((items) => [...items, { role: 'loop', text: data.answer || 'I could not answer that yet.' }]) } finally { setBusy(false) }
+    try { const data = await postJson<{ answer?: string }>('/api/ask-loop', { question, profile, reviews: reviewItems, topics, conversation: messages.slice(-8) }); setMessages((items) => [...items, { role: 'loop', text: data.answer || 'I could not answer that yet.' }]) } finally { setBusy(false) }
   }
   return <div className="app-shell"><Sidebar active="chat" onNavigate={onNavigate} dueCount={reviewItems.filter((item) => item.due === 'Today' || item.due === 'Overdue').length} /><main className="dashboard-main chat-main"><header className="page-header"><div><span className="eyebrow">Practice companion</span><h1>Ask Loop</h1><p>Ask follow-up questions about your plan, mistakes, companies, or the problem repository.</p></div></header><section className="chat-card"><div className="chat-messages">{messages.length === 0 && <p className="hint-empty">Try: “I only have 15 minutes—what should I do?” then ask “why that problem?”</p>}{messages.map((message, index) => <div key={index} className={`chat-message ${message.role}`}><span>{message.role === 'loop' ? 'LOOP' : 'YOU'}</span><p>{message.text}</p></div>)}</div><form className="chat-form" onSubmit={send}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Ask a follow-up…" /><button className="primary-button" disabled={busy}>{busy ? 'Thinking…' : 'Send'}</button></form></section></main></div>
 }
@@ -387,7 +376,7 @@ function Dashboard({ profile, reviewItems, topics, onNavigate, onUpdateNote, onU
   const todayItems = reviewItems.filter((item) => item.due === 'Today' || item.due === 'Overdue' || item.status === 'New')
   const nextItem = todayItems[0] ?? reviewItems[0]
   const startPractice = () => {
-    window.localStorage.setItem('loop-focus-minutes', String(availableMinutes))
+    writeFocusMinutes(availableMinutes)
     onNavigate('practice')
   }
   return (
@@ -402,7 +391,7 @@ function Dashboard({ profile, reviewItems, topics, onNavigate, onUpdateNote, onU
 
         <section className="today-plan">
           <div className="today-plan-top"><div><span className="eyebrow">Today</span><h2>{dueCount > 0 ? `${dueCount} problem${dueCount === 1 ? '' : 's'} to revisit` : 'Your next problem'}</h2><p>{nextItem ? `${nextItem.name} is your highest-priority ${nextItem.status === 'New' ? 'first attempt' : 'redo'}.` : 'Choose a problem to begin your plan.'}</p></div><div className="time-choice"><span className="eyebrow">I have</span><div>{[15, 25, 45, 60].map((minutes) => <button key={minutes} className={availableMinutes === minutes ? 'selected' : ''} onClick={() => setAvailableMinutes(minutes)}>{minutes}m</button>)}</div></div></div>
-          <div className="today-problems">{todayItems.slice(0, 3).map((item, index) => <button key={item.id} className={index === 0 ? 'recommended' : ''} onClick={() => { window.localStorage.setItem('loop-focus-minutes', String(availableMinutes)); onNavigate('practice') }}><span>{index === 0 ? 'NEXT' : item.status === 'New' ? 'NEW' : 'REDO'}</span><strong>{item.name}</strong><small>{item.category} · {item.difficulty} · {item.due}</small><ChevronRight size={15} /></button>)}</div>
+          <div className="today-problems">{todayItems.slice(0, 3).map((item, index) => <button key={item.id} className={index === 0 ? 'recommended' : ''} onClick={() => { writeFocusMinutes(availableMinutes); onNavigate('practice') }}><span>{index === 0 ? 'NEXT' : item.status === 'New' ? 'NEW' : 'REDO'}</span><strong>{item.name}</strong><small>{item.category} · {item.difficulty} · {item.due}</small><ChevronRight size={15} /></button>)}</div>
         </section>
 
         <section className="section-heading log-heading"><div><h2>Problems</h2><p>Click any cell to edit. Changes save automatically.</p></div></section>
@@ -568,7 +557,7 @@ function formatTime(seconds: number) {
 
 function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => void; onComplete: (mistake: string, problemName: string, problem: PracticeProblem) => void; onNavigate: (screen: Screen) => void; dueCount: number }) {
   const [timerMode, setTimerMode] = useState<'focus' | 'break'>('focus')
-  const [remaining, setRemaining] = useState(() => Number(window.localStorage.getItem('loop-focus-minutes') || 25) * 60)
+  const [remaining, setRemaining] = useState(() => readFocusMinutes() * 60)
   const [running, setRunning] = useState(false)
   const [recording, setRecording] = useState(false)
   const [transcript, setTranscript] = useState('')
@@ -576,7 +565,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
   const [sessionDone, setSessionDone] = useState(false)
   const [analyzing, setAnalyzing] = useState(false)
   const [analysisMistake, setAnalysisMistake] = useState('')
-  const [selectedProblemId, setSelectedProblemId] = useState(() => Number(window.localStorage.getItem('loop-focus-minutes') || 25) <= 15 ? 'two-sum' : 'course-schedule')
+  const [selectedProblemId, setSelectedProblemId] = useState(() => readFocusMinutes() <= 15 ? 'two-sum' : 'course-schedule')
   const [captureError, setCaptureError] = useState('')
   const [stuckMoments, setStuckMoments] = useState<Array<{ at: number; source: 'student' | 'silence' }>>([])
   const [customTitle, setCustomTitle] = useState('')
@@ -607,7 +596,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
     setSelectedProblemId(id)
     setCode(internalStarters[id] ?? `class Solution {\n    // Paste or write your ${practiceProblems.find((problem) => problem.id === id)?.name || 'solution'} here\n}`)
     setTestResult(null)
-    setRemaining(Number(window.localStorage.getItem('loop-focus-minutes') || 25) * 60)
+    setRemaining(readFocusMinutes() * 60)
     setTimerMode('focus')
     setRunning(false)
     setTranscript('')
@@ -623,7 +612,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
     setSelectedProblemId(problem.id)
     setCode('// Paste your solution here.\n')
     setTestResult(null)
-    setRemaining(Number(window.localStorage.getItem('loop-focus-minutes') || 25) * 60)
+    setRemaining(readFocusMinutes() * 60)
     setTimerMode('focus')
     setRunning(false)
     setTranscript('')
@@ -639,8 +628,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
     setRunningCode(true)
     setTestResult(null)
     try {
-      const response = await fetch('/api/run-diagnostic', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language: 'Java', problemId, code }) })
-      const result = await response.json()
+      const result = await postJson<Partial<TestResult>>('/api/run-diagnostic', { language: 'Java', problemId, code })
       setTestResult({ passed: result.passed ?? 0, total: result.total ?? 6, error: result.error ?? null, details: result.details ?? [] })
     } catch {
       setTestResult({ passed: 0, total: 6, error: 'The internal runner is unavailable.', details: [] })
@@ -656,8 +644,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
     setHintInput('')
     setAskingHint(true)
     try {
-      const response = await fetch('/api/hint', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ problem: selectedProblem, code, testResult, messages: hintMessages }) })
-      const result = await response.json()
+      const result = await postJson<{ answer?: string }>('/api/hint', { problem: selectedProblem, code, testResult, messages: hintMessages })
       setHintMessages((messages) => [...messages, { role: 'loop', text: result.answer || 'Trace the smallest failing example and name the invariant.' }])
     } finally {
       setAskingHint(false)
@@ -848,7 +835,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
 
           <aside className="practice-rail">
             <article className="practice-picker">
-              <div className="picker-heading"><span className="eyebrow">Pick a problem</span><span>{Number(window.localStorage.getItem('loop-focus-minutes') || 25)} min</span></div>
+              <div className="picker-heading"><span className="eyebrow">Pick a problem</span><span>{readFocusMinutes()} min</span></div>
               <div className="picker-list">
                 {practiceProblems.map((problem, index) => <div className={`picker-row ${selectedProblem.id === problem.id ? 'selected' : ''}`} key={problem.id}><button disabled={recording || analyzing} onClick={() => selectProblem(problem.id)}><span className="picker-number">{String(index + 1).padStart(2, '0')}</span><span><strong>{problem.name}</strong><small>{problem.difficulty} · {problem.category}</small></span><ChevronRight size={14} /></button><a href={problem.url} target="_blank" rel="noreferrer">link</a></div>)}
               </div>
@@ -881,41 +868,41 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
 }
 
 export default function App() {
-  const saved = window.localStorage.getItem('loop-profile')
-  const savedUsername = window.localStorage.getItem('loop-username') || undefined
-  const savedProfile: Profile = saved ? { ...defaultProfile, ...JSON.parse(saved), username: (JSON.parse(saved) as Profile).username || savedUsername } : { ...defaultProfile, username: savedUsername }
-  const authToken = window.localStorage.getItem('loop-auth-token')
-  const [screen, setScreen] = useState<Screen>(authToken ? (saved ? 'dashboard' : 'onboarding') : 'auth')
-  const [profile, setProfile] = useState<Profile>(savedProfile)
-  const [topics, setTopics] = useState<Topic[]>(() => {
-    const storedTopics = window.localStorage.getItem('loop-topics')
-    return storedTopics ? JSON.parse(storedTopics) : roadmap
-  })
-  const [reviewItems, setReviewItems] = useState<ReviewItem[]>(() => {
-    const storedReviews = window.localStorage.getItem('loop-reviews')
-    return storedReviews ? JSON.parse(storedReviews) : reviews
-  })
+  const savedProfile = readStoredJson<Profile | null>(storageKeys.profile, null)
+  const savedUsername = window.localStorage.getItem(storageKeys.username) || undefined
+  const initialProfile: Profile = savedProfile ? { ...defaultProfile, ...savedProfile, username: savedProfile.username || savedUsername } : { ...defaultProfile, username: savedUsername }
+  const authToken = window.localStorage.getItem(storageKeys.authToken)
+  const [screen, setScreen] = useState<Screen>(authToken ? (savedProfile ? 'dashboard' : 'onboarding') : 'auth')
+  const [profile, setProfile] = useState<Profile>(initialProfile)
+  const [topics, setTopics] = useState<Topic[]>(() => readStoredJson<Topic[]>(storageKeys.topics, roadmap))
+  const [reviewItems, setReviewItems] = useState<ReviewItem[]>(() => readStoredJson<ReviewItem[]>(storageKeys.reviews, reviews))
 
   const syncAccount = (nextProfile: Profile, nextReviews = reviewItems, nextTopics = topics) => {
-    const token = window.localStorage.getItem('loop-auth-token')
+    const token = window.localStorage.getItem(storageKeys.authToken)
     if (!token) return
-    void fetch('/api/auth/sync', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ profile: nextProfile, reviews: nextReviews, topics: nextTopics }) })
+    void postJson('/api/auth/sync', { profile: nextProfile, reviews: nextReviews, topics: nextTopics }, token)
+  }
+
+  const persistReviews = (updated: ReviewItem[]) => {
+    setReviewItems(updated)
+    writeStoredJson(storageKeys.reviews, updated)
+    syncAccount(profile, updated, topics)
   }
 
   const authenticated = (user: AuthUser, token: string) => {
-    window.localStorage.setItem('loop-auth-token', token)
-    window.localStorage.setItem('loop-username', user.username)
+    window.localStorage.setItem(storageKeys.authToken, token)
+    window.localStorage.setItem(storageKeys.username, user.username)
     const nextProfile = user.profile ? { ...defaultProfile, ...user.profile, username: user.username, email: user.email } : { ...defaultProfile, username: user.username, email: user.email }
     setProfile(nextProfile)
-    window.localStorage.setItem('loop-profile', JSON.stringify(nextProfile))
-    if (user.reviews) { setReviewItems(user.reviews); window.localStorage.setItem('loop-reviews', JSON.stringify(user.reviews)) } else { setReviewItems(reviews); window.localStorage.setItem('loop-reviews', JSON.stringify(reviews)) }
-    if (user.topics) { setTopics(user.topics); window.localStorage.setItem('loop-topics', JSON.stringify(user.topics)) } else { setTopics(roadmap); window.localStorage.setItem('loop-topics', JSON.stringify(roadmap)) }
+    writeStoredJson(storageKeys.profile, nextProfile)
+    if (user.reviews) { setReviewItems(user.reviews); writeStoredJson(storageKeys.reviews, user.reviews) } else { setReviewItems(reviews); writeStoredJson(storageKeys.reviews, reviews) }
+    if (user.topics) { setTopics(user.topics); writeStoredJson(storageKeys.topics, user.topics) } else { setTopics(roadmap); writeStoredJson(storageKeys.topics, roadmap) }
     setScreen(user.profile ? 'dashboard' : 'onboarding')
   }
 
   const beginDiagnostic = (nextProfile: Profile) => {
     setProfile(nextProfile)
-    window.localStorage.setItem('loop-profile', JSON.stringify(nextProfile))
+    writeStoredJson(storageKeys.profile, nextProfile)
     syncAccount(nextProfile, reviewItems, topics)
     setScreen('diagnostic')
   }
@@ -944,10 +931,10 @@ export default function App() {
       }
     })
     setReviewItems(attempted)
-    window.localStorage.setItem('loop-profile', JSON.stringify(profile))
-    window.localStorage.setItem('loop-score', String(mastery))
-    window.localStorage.setItem('loop-topics', JSON.stringify(adjusted))
-    window.localStorage.setItem('loop-reviews', JSON.stringify(attempted))
+    writeStoredJson(storageKeys.profile, profile)
+    window.localStorage.setItem(storageKeys.score, String(mastery))
+    writeStoredJson(storageKeys.topics, adjusted)
+    writeStoredJson(storageKeys.reviews, attempted)
     syncAccount(profile, attempted, adjusted)
     setScreen('dashboard')
   }
@@ -960,9 +947,7 @@ export default function App() {
         ? { ...item, status: 'Review' as const, due: 'Tomorrow', interval: '1 day', date: today, redone: today, mistake, updatedAt: new Date().toISOString() }
         : item)
       : [...reviewItems, { id: Math.max(...reviewItems.map((item) => item.id), 0) + 1, category: problem.category, name: problemName, difficulty: problem.difficulty, companies: problem.companies, note: '', status: 'Review' as const, mistake, due: 'Tomorrow', interval: '1 day', date: today, redone: today, resource: problem.url, updatedAt: new Date().toISOString() }]
-    setReviewItems(updated)
-    window.localStorage.setItem('loop-reviews', JSON.stringify(updated))
-    syncAccount(profile, updated, topics)
+    persistReviews(updated)
   }
 
   const rateReview = (id: number, rating: ReviewRating) => {
@@ -1006,29 +991,21 @@ export default function App() {
         status: nextRepetitions >= 3 && rating !== 'again' ? 'Mastered' as const : 'Review' as const,
       }
     })
-    setReviewItems(updated)
-    window.localStorage.setItem('loop-reviews', JSON.stringify(updated))
-    syncAccount(profile, updated, topics)
+    persistReviews(updated)
   }
 
   const updateNote = (id: number, note: string) => {
     const updated = reviewItems.map((item) => item.id === id ? { ...item, note, updatedAt: new Date().toISOString() } : item)
-    setReviewItems(updated)
-    window.localStorage.setItem('loop-reviews', JSON.stringify(updated))
-    syncAccount(profile, updated, topics)
+    persistReviews(updated)
   }
 
   const updateMistake = (id: number, mistake: string) => {
     const updated = reviewItems.map((item) => item.id === id ? { ...item, mistake, updatedAt: new Date().toISOString() } : item)
-    setReviewItems(updated)
-    window.localStorage.setItem('loop-reviews', JSON.stringify(updated))
-    syncAccount(profile, updated, topics)
+    persistReviews(updated)
   }
   const updateItem = (id: number, patch: Partial<ReviewItem>) => {
     const updated = reviewItems.map((item) => item.id === id ? { ...item, ...patch, updatedAt: new Date().toISOString() } : item)
-    setReviewItems(updated)
-    window.localStorage.setItem('loop-reviews', JSON.stringify(updated))
-    syncAccount(profile, updated, topics)
+    persistReviews(updated)
   }
 
   if (screen === 'auth') return <AuthGate onAuthenticated={authenticated} />
