@@ -23,12 +23,38 @@ function jsonResponse(res, status, body) {
   res.end(JSON.stringify(body))
 }
 
+function errorMessage(error, fallback) {
+  return error instanceof Error && error.message ? error.message : fallback
+}
+
+function logFailure(scope, error) {
+  console.error(`[loop] ${scope}:`, error instanceof Error ? error.stack || error.message : error)
+}
+
+class HttpError extends Error {
+  constructor(status, message, cause) {
+    super(message, cause === undefined ? undefined : { cause })
+    this.status = status
+  }
+}
+
 function hashToken(token) {
   return scryptSync(token, 'loop-session-token', 32).toString('hex')
 }
 
+function storedJson(value, column, userId) {
+  if (!value) return null
+  try {
+    return JSON.parse(value)
+  } catch (error) {
+    // A corrupt column must not lock the account out of the app.
+    logFailure(`parsing ${column} for user ${userId}`, error)
+    return null
+  }
+}
+
 function publicUser(user) {
-  return { id: user.id, username: user.username, email: user.email, profile: user.profile_json ? JSON.parse(user.profile_json) : null, reviews: user.reviews_json ? JSON.parse(user.reviews_json) : null, topics: user.topics_json ? JSON.parse(user.topics_json) : null }
+  return { id: user.id, username: user.username, email: user.email, profile: storedJson(user.profile_json, 'profile_json', user.id), reviews: storedJson(user.reviews_json, 'reviews_json', user.id), topics: storedJson(user.topics_json, 'topics_json', user.id) }
 }
 
 function createSession(userId) {
@@ -76,8 +102,11 @@ async function askLoop(body) {
       const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${provider.model}:generateContent?key=${provider.key}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ systemInstruction: { parts: [{ text: 'You are Loop, a thoughtful interview coach. Answer follow-ups directly, ask one clarifying question when needed, and never invent progress.' }] }, contents: [{ role: 'user', parts: [{ text: JSON.stringify(context) }] }] }) })
       const data = await response.json(); const answer = data.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('').trim()
       if (response.ok && answer) return { answer, source: 'llm' }
-    } catch { /* local fallback */ }
-    return { answer: fallback, source: 'local' }
+      logFailure('ask-loop gemini request', new Error(`${response.status} ${response.statusText}: ${data.error?.message || 'no answer in response'}`))
+    } catch (error) {
+      logFailure('ask-loop gemini request', error)
+    }
+    return { answer: fallback, source: 'local', fallbackReason: 'The Gemini request failed, so Loop answered from local progress data.' }
   }
   if (process.env.OPENROUTER_API_KEY) {
     try {
@@ -85,34 +114,53 @@ async function askLoop(body) {
       const data = await response.json()
       const answer = data.choices?.[0]?.message?.content?.trim()
       if (response.ok && answer) return { answer, source: 'llm' }
-    } catch { /* local answer below */ }
-    return { answer: fallback, source: 'local' }
+      logFailure('ask-loop openrouter request', new Error(`${response.status} ${response.statusText}: ${data.error?.message || 'no answer in response'}`))
+    } catch (error) {
+      logFailure('ask-loop openrouter request', error)
+    }
+    return { answer: fallback, source: 'local', fallbackReason: 'The OpenRouter request failed, so Loop answered from local progress data.' }
   }
   try {
     const response = await fetch('https://api.openai.com/v1/responses', { method: 'POST', headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.OPENAI_MODEL || 'gpt-5-mini', input: [{ role: 'system', content: 'You are Loop, a concise interview-prep coach. Use only the supplied progress data. Recommend one concrete next action and explain why. Never invent test results.' }, { role: 'user', content: JSON.stringify({ question: body.question, profile: body.profile, reviews: (body.reviews || []).slice(0, 20), topics: (body.topics || []).slice(0, 18) }) }], max_output_tokens: 220 }) })
     const data = await response.json()
     const answer = data.output_text || data.output?.flatMap((item) => item.content || []).map((part) => part.text || '').join('').trim()
     if (response.ok && answer) return { answer, source: 'llm' }
-  } catch {
+    logFailure('ask-loop openai request', new Error(`${response.status} ${response.statusText}: ${data.error?.message || 'no answer in response'}`))
+  } catch (error) {
     // The local answer keeps the product usable when the model is unavailable.
+    logFailure('ask-loop openai request', error)
   }
-  return { answer: fallback, source: 'local' }
+  return { answer: fallback, source: 'local', fallbackReason: 'The OpenAI request failed, so Loop answered from local progress data.' }
 }
 
 async function rememberWithMem0(userId, memories) {
   if (!process.env.MEM0_API_KEY || !memories?.length) return
+  // Local SQLite remains the source of truth, so Mem0 failures are logged instead of failing the request.
   try {
-    await fetch(process.env.MEM0_API_URL || 'https://api.mem0.ai/v1/memories', { method: 'POST', headers: { Authorization: `Token ${process.env.MEM0_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: String(userId), messages: memories.map((text) => ({ role: 'user', content: text })) }) })
-  } catch { /* local SQLite remains the source of truth when Mem0 is unavailable */ }
+    const response = await fetch(process.env.MEM0_API_URL || 'https://api.mem0.ai/v1/memories', { method: 'POST', headers: { Authorization: `Token ${process.env.MEM0_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: String(userId), messages: memories.map((text) => ({ role: 'user', content: text })) }) })
+    if (!response.ok) logFailure('mem0 memory write', new Error(`${response.status} ${response.statusText}: ${(await response.text()).slice(0, 500)}`))
+  } catch (error) {
+    logFailure('mem0 memory write', error)
+  }
 }
 
 async function sendTwilioReminder({ to, body }) {
-  if (!process.env.TWILIO_ACCOUNT_SID || !process.env.TWILIO_AUTH_TOKEN || !process.env.TWILIO_FROM_NUMBER) throw new Error('Twilio is not configured.')
+  if (!process.env.TWILIO_ACCOUNT_SID || !process.env.TWILIO_AUTH_TOKEN || !process.env.TWILIO_FROM_NUMBER) throw new HttpError(503, 'Twilio is not configured.')
   const auth = Buffer.from(`${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`).toString('base64')
   const form = new URLSearchParams({ To: to, From: process.env.TWILIO_FROM_NUMBER, Body: body })
-  const response = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`, { method: 'POST', headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' }, body: form })
-  if (!response.ok) throw new Error('Twilio could not send the reminder.')
-  return response.json()
+  let response
+  try {
+    response = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`, { method: 'POST', headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' }, body: form })
+  } catch (error) {
+    logFailure('twilio reminder request', error)
+    throw new HttpError(502, `Twilio could not be reached: ${errorMessage(error, 'network error')}`, error)
+  }
+  const payload = await response.json().catch(() => null)
+  if (!response.ok) {
+    logFailure('twilio reminder response', new Error(`${response.status} ${response.statusText}: ${JSON.stringify(payload)}`))
+    throw new HttpError(response.status >= 500 ? 502 : 400, `Twilio could not send the reminder: ${payload?.message || `${response.status} ${response.statusText}`}`)
+  }
+  return payload
 }
 
 function fallbackHint({ problem, testResult, messages = [] }) {
@@ -134,10 +182,12 @@ async function hintLoop(body) {
     const data = await response.json()
     const answer = data.output_text || data.output?.flatMap((item) => item.content || []).map((part) => part.text || '').join('').trim()
     if (response.ok && answer) return { answer, source: 'llm' }
-  } catch {
+    logFailure('hint openai request', new Error(`${response.status} ${response.statusText}: ${data.error?.message || 'no answer in response'}`))
+  } catch (error) {
     // Fall back to a deterministic Socratic hint when the model is unavailable.
+    logFailure('hint openai request', error)
   }
-  return { answer: fallback, source: 'local' }
+  return { answer: fallback, source: 'local', fallbackReason: 'The hint model was unavailable, so Loop used its built-in Socratic hint.' }
 }
 
 const suites = {
@@ -183,7 +233,7 @@ function matrix(values, language) {
 
 function buildHarness(language, problemId, code) {
   const tests = suites[problemId]
-  if (!tests) throw new Error('Unknown diagnostic problem.')
+  if (!tests) throw new HttpError(400, 'Unknown diagnostic problem.')
   const isTwoSum = problemId === 'two-sum'
   const isDuplicate = problemId === 'contains-duplicate'
 
@@ -279,7 +329,7 @@ function buildHarness(language, problemId, code) {
     }
   }
 
-  throw new Error('Language runner is unavailable.')
+  throw new HttpError(400, `Language runner is unavailable for ${String(language)}.`)
 }
 
 function runProcess(command, args, cwd, timeoutMs = 6_000) {
@@ -288,11 +338,25 @@ function runProcess(command, args, cwd, timeoutMs = 6_000) {
     let stdout = ''
     let stderr = ''
     let timedOut = false
+    let spawnFailed = false
+    let settled = false
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL') }, timeoutMs)
+    const settle = (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ code, stdout, stderr, timedOut, spawnFailed })
+    }
     child.stdout.on('data', (chunk) => { if (stdout.length < maxOutput) stdout += chunk })
     child.stderr.on('data', (chunk) => { if (stderr.length < maxOutput) stderr += chunk })
-    child.on('error', (error) => { stderr += error.message })
-    child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr, timedOut }) })
+    child.on('error', (error) => {
+      spawnFailed = true
+      logFailure(`spawn ${command}`, error)
+      stderr += error.code === 'ENOENT' ? `${command} is not installed or is not on PATH.` : error.message
+      // 'close' never fires when the process could not be spawned at all.
+      settle(127)
+    })
+    child.on('close', (code) => settle(code))
   })
 }
 
@@ -306,7 +370,7 @@ const sandboxImages = {
 
 function runSandboxProcess(command, args, cwd, language, timeoutMs = 6_000) {
   const image = sandboxImages[language]
-  if (!image) return Promise.resolve({ code: 127, stdout: '', stderr: 'No sandbox image configured.', timedOut: false })
+  if (!image) return Promise.resolve({ code: 127, stdout: '', stderr: `No sandbox image configured for ${String(language)}.`, timedOut: false, spawnFailed: false })
   const dockerArgs = [
     'run', '--rm', '--network', 'none', '--memory', '256m', '--cpus', '1', '--pids-limit', '64',
     '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -316,8 +380,12 @@ function runSandboxProcess(command, args, cwd, language, timeoutMs = 6_000) {
   return runProcess('docker', dockerArgs, cwd, timeoutMs)
 }
 
+function runnerUnavailable(result) {
+  return result.spawnFailed || /docker api|docker daemon|cannot connect to the docker/i.test(result.stderr)
+}
+
 async function executeDiagnostic({ language, problemId, code }) {
-  if (typeof code !== 'string' || code.length > 50_000) throw new Error('Code must be between 1 and 50,000 characters.')
+  if (typeof code !== 'string' || code.length > 50_000) throw new HttpError(400, 'Code must be between 1 and 50,000 characters.')
   const harness = buildHarness(language, problemId, code)
   const runDir = await mkdtemp(path.join(os.tmpdir(), 'loop-run-'))
   try {
@@ -325,16 +393,20 @@ async function executeDiagnostic({ language, problemId, code }) {
     const runner = process.env.RUNNER_MODE === 'local' ? runProcess : (cmd, args, dir, timeout) => runSandboxProcess(cmd, args, dir, language, timeout)
     if (harness.compile) {
       const compiled = await runner(harness.compile[0], harness.compile[1], runDir, 15_000)
-      if (compiled.code !== 0 || compiled.timedOut) return { passed: 0, total: compiled.timedOut || /docker api|docker daemon/i.test(compiled.stderr) ? 0 : suites[problemId].length, error: compiled.timedOut ? 'Compilation timed out.' : compiled.stderr.slice(0, 2_000) || 'Container runner unavailable. Start Docker and retry.', details: [] }
+      if (runnerUnavailable(compiled)) throw new HttpError(503, `Code runner unavailable. ${compiled.stderr.slice(0, 500) || 'Start Docker and retry.'}`)
+      if (compiled.code !== 0 || compiled.timedOut) return { passed: 0, total: compiled.timedOut ? 0 : suites[problemId].length, error: compiled.timedOut ? 'Compilation timed out.' : compiled.stderr.slice(0, 2_000) || `Compilation failed with exit code ${compiled.code}.`, details: [] }
     }
     const executed = await runner(harness.run[0], harness.run[1], runDir)
+    if (runnerUnavailable(executed)) throw new HttpError(503, `Code runner unavailable. ${executed.stderr.slice(0, 500) || 'Start Docker and retry.'}`)
     if (executed.timedOut) return { passed: 0, total: suites[problemId].length, error: 'Execution exceeded the 6-second limit.', details: [] }
     const outcomes = new Map()
     for (const match of executed.stdout.matchAll(/LOOP_RESULT:(\d+):(PASS|FAIL)/g)) outcomes.set(Number(match[1]), match[2] === 'PASS')
     const details = suites[problemId].map((test, index) => ({ label: test.label, passed: outcomes.get(index) === true }))
-    return { passed: details.filter((test) => test.passed).length, total: details.length, error: executed.code === 0 ? null : executed.stderr.slice(0, 2_000), details }
+    const error = executed.code === 0 ? null : executed.stderr.slice(0, 2_000) || `The submission exited with code ${executed.code}.`
+    return { passed: details.filter((test) => test.passed).length, total: details.length, error, details }
   } finally {
-    await rm(runDir, { recursive: true, force: true })
+    // Cleanup failures must not replace the original result or error.
+    await rm(runDir, { recursive: true, force: true }).catch((error) => logFailure(`cleanup ${runDir}`, error))
   }
 }
 
@@ -342,41 +414,43 @@ async function readJson(req) {
   let body = ''
   for await (const chunk of req) {
     body += chunk
-    if (body.length > 1_000_000) throw new Error('Request is too large.')
+    if (body.length > 1_000_000) throw new HttpError(413, 'Request is too large.')
   }
-  return JSON.parse(body)
+  try {
+    return JSON.parse(body)
+  } catch (error) {
+    throw new HttpError(400, 'Request body must be valid JSON.', error)
+  }
 }
 
 const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' })
-const server = http.createServer(async (req, res) => {
+
+async function handleRequest(req, res) {
   if (req.method === 'POST' && (req.url === '/api/auth/signup' || req.url === '/api/auth/login')) {
-    try {
-      const body = await readJson(req)
-      const email = String(body.email || '').trim().toLowerCase()
-      const password = String(body.password || '')
-      const username = String(body.username || '').trim()
-      if (!email.includes('@') || password.length < 8 || (req.url.endsWith('signup') && username.length < 2)) return jsonResponse(res, 400, { error: 'Use a valid email, a username, and a password with at least 8 characters.' })
-      let user
-      if (req.url.endsWith('signup')) {
-        const salt = randomBytes(16).toString('hex')
-        const hash = scryptSync(password, salt, 64).toString('hex')
-        try {
-          const result = authDb.prepare('INSERT INTO users (username, email, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)').run(username, email, hash, salt, new Date().toISOString())
-          user = authDb.prepare('SELECT * FROM users WHERE id = ?').get(Number(result.lastInsertRowid))
-        } catch {
-          return jsonResponse(res, 409, { error: 'An account with that email already exists.' })
-        }
-      } else {
-        user = authDb.prepare('SELECT * FROM users WHERE email = ?').get(email)
-        if (!user) return jsonResponse(res, 401, { error: 'Email or password is incorrect.' })
-        const expected = Buffer.from(user.password_hash, 'hex')
-        const actual = scryptSync(password, user.password_salt, 64)
-        if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return jsonResponse(res, 401, { error: 'Email or password is incorrect.' })
+    const body = await readJson(req)
+    const email = String(body.email || '').trim().toLowerCase()
+    const password = String(body.password || '')
+    const username = String(body.username || '').trim()
+    if (!email.includes('@') || password.length < 8 || (req.url.endsWith('signup') && username.length < 2)) return jsonResponse(res, 400, { error: 'Use a valid email, a username, and a password with at least 8 characters.' })
+    let user
+    if (req.url.endsWith('signup')) {
+      const salt = randomBytes(16).toString('hex')
+      const hash = scryptSync(password, salt, 64).toString('hex')
+      try {
+        const result = authDb.prepare('INSERT INTO users (username, email, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)').run(username, email, hash, salt, new Date().toISOString())
+        user = authDb.prepare('SELECT * FROM users WHERE id = ?').get(Number(result.lastInsertRowid))
+      } catch (error) {
+        if (/UNIQUE constraint failed/i.test(errorMessage(error, ''))) return jsonResponse(res, 409, { error: 'An account with that email already exists.' })
+        throw new HttpError(500, 'Could not create the account.', error)
       }
-      return jsonResponse(res, 200, { token: createSession(user.id), user: publicUser(user) })
-    } catch (error) {
-      return jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Authentication failed.' })
+    } else {
+      user = authDb.prepare('SELECT * FROM users WHERE email = ?').get(email)
+      if (!user) return jsonResponse(res, 401, { error: 'Email or password is incorrect.' })
+      const expected = Buffer.from(user.password_hash, 'hex')
+      const actual = scryptSync(password, user.password_salt, 64)
+      if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return jsonResponse(res, 401, { error: 'Email or password is incorrect.' })
     }
+    return jsonResponse(res, 200, { token: createSession(user.id), user: publicUser(user) })
   }
   if (req.method === 'POST' && req.url === '/api/auth/request-reset') {
     const body = await readJson(req)
@@ -402,44 +476,32 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && req.url === '/api/auth/sync') {
     const user = authenticatedUser(req)
     if (!user) return jsonResponse(res, 401, { error: 'Sign in required.' })
+    const body = await readJson(req)
     try {
-      const body = await readJson(req)
       authDb.prepare('UPDATE users SET profile_json = ?, reviews_json = ?, topics_json = ? WHERE id = ?').run(JSON.stringify(body.profile || null), JSON.stringify(body.reviews || []), JSON.stringify(body.topics || []), user.id)
-      void rememberWithMem0(user.id, (body.reviews || []).filter((item) => item.mistake).slice(0, 10).map((item) => `Mistake on ${item.name}: ${item.mistake}`))
-      return jsonResponse(res, 200, { ok: true })
     } catch (error) {
-      return jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Could not save progress.' })
+      throw new HttpError(500, 'Could not save progress.', error)
     }
+    rememberWithMem0(user.id, (body.reviews || []).filter((item) => item.mistake).slice(0, 10).map((item) => `Mistake on ${item.name}: ${item.mistake}`)).catch((error) => logFailure('mem0 memory write', error))
+    return jsonResponse(res, 200, { ok: true })
   }
   if (req.method === 'POST' && req.url === '/api/reminders/send') {
     const user = authenticatedUser(req)
     if (!user) return jsonResponse(res, 401, { error: 'Sign in required.' })
-    try {
-      const body = await readJson(req)
-      const profile = body.profile || {}
-      if (!profile.phone || profile.reminders === false) return jsonResponse(res, 400, { error: 'Add a phone number and enable reminders first.' })
-      await sendTwilioReminder({ to: profile.phone, body: body.message || 'Loop reminder: you have an interview problem ready for practice today.' })
-      return jsonResponse(res, 200, { ok: true })
-    } catch (error) { return jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Reminder failed.' }) }
+    const body = await readJson(req)
+    const profile = body.profile || {}
+    if (!profile.phone || profile.reminders === false) return jsonResponse(res, 400, { error: 'Add a phone number and enable reminders first.' })
+    await sendTwilioReminder({ to: profile.phone, body: body.message || 'Loop reminder: you have an interview problem ready for practice today.' })
+    return jsonResponse(res, 200, { ok: true })
   }
   if (req.method === 'POST' && req.url === '/api/ask-loop') {
-    try {
-      return jsonResponse(res, 200, await askLoop(await readJson(req)))
-    } catch (error) {
-      return jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Ask Loop failed.' })
-    }
+    return jsonResponse(res, 200, await askLoop(await readJson(req)))
   }
   if (req.method === 'POST' && req.url === '/api/hint') {
-    try {
-      return jsonResponse(res, 200, await hintLoop(await readJson(req)))
-    } catch (error) {
-      return jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Hint failed.' })
-    }
+    return jsonResponse(res, 200, await hintLoop(await readJson(req)))
   }
   if (req.method === 'GET' && req.url === '/api/problem-discovery') {
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(getProblemCollectorSnapshot()))
-    return
+    return jsonResponse(res, 200, getProblemCollectorSnapshot())
   }
   if (req.method === 'GET' && req.url.startsWith('/api/problem-repository')) {
     const query = new URL(req.url, `http://${host}:${port}`).searchParams.get('q')?.toLowerCase() || ''
@@ -448,23 +510,42 @@ const server = http.createServer(async (req, res) => {
     return jsonResponse(res, 200, { results, lastRun: getProblemCollectorSnapshot().lastRun, nextRun: getProblemCollectorSnapshot().nextRun })
   }
   if (req.method === 'POST' && req.url === '/api/problem-discovery/run') {
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(await runProblemCollector()))
-    return
+    return jsonResponse(res, 200, await runProblemCollector())
   }
   if (req.method === 'POST' && req.url === '/api/run-diagnostic') {
-    res.setHeader('Content-Type', 'application/json')
-    try {
-      const result = await executeDiagnostic(await readJson(req))
-      res.statusCode = 200
-      res.end(JSON.stringify(result))
-    } catch (error) {
-      res.statusCode = 400
-      res.end(JSON.stringify({ error: error instanceof Error ? error.message : 'Runner failed.' }))
-    }
-    return
+    return jsonResponse(res, 200, await executeDiagnostic(await readJson(req)))
   }
-  vite.middlewares(req, res, () => undefined)
+  vite.middlewares(req, res, (error) => {
+    if (!error) return
+    logFailure(`vite middleware ${req.url}`, error)
+    if (!res.headersSent && !res.writableEnded) jsonResponse(res, 500, { error: 'The dev server could not serve this request.' })
+  })
+}
+
+const server = http.createServer((req, res) => {
+  // Every route runs inside this guard so a rejected handler answers the request instead of
+  // leaving the client hanging on an unhandled rejection.
+  handleRequest(req, res).catch((error) => {
+    logFailure(`${req.method} ${req.url}`, error)
+    if (res.headersSent || res.writableEnded) {
+      res.destroy()
+      return
+    }
+    const status = error instanceof HttpError ? error.status : 500
+    jsonResponse(res, status, { error: status >= 500 && !(error instanceof HttpError) ? 'The server hit an unexpected error. Check the server logs for details.' : errorMessage(error, 'Request failed.') })
+  })
+})
+
+server.on('error', (error) => {
+  logFailure('http server', error)
+  if (error.code === 'EADDRINUSE') console.error(`[loop] Port ${port} is already in use. Stop the other process or set a different port.`)
+  process.exitCode = 1
+})
+
+process.on('unhandledRejection', (reason) => logFailure('unhandled promise rejection', reason))
+process.on('uncaughtException', (error) => {
+  logFailure('uncaught exception', error)
+  process.exit(1)
 })
 
 server.listen(port, host, () => {
@@ -472,4 +553,8 @@ server.listen(port, host, () => {
   console.log(`Diagnostic execution uses Docker containers by default (RUNNER_MODE=local is an explicit development escape hatch).`)
 })
 
-await startProblemCollector()
+try {
+  await startProblemCollector()
+} catch (error) {
+  logFailure('problem collector startup', error)
+}

@@ -50,7 +50,7 @@ type SpeechRecognitionLike = {
   interimResults: boolean
   lang: string
   onresult: ((event: { results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }> }) => void) | null
-  onerror: (() => void) | null
+  onerror: ((event: { error?: string; message?: string }) => void) | null
   onend?: (() => void) | null
   start: () => void
   stop: () => void
@@ -97,6 +97,38 @@ const rolesByType: Record<string, string[]> = {
   'Technical Programs & Solutions': ['Technical Program Manager', 'Solutions Architect', 'Solutions Engineer', 'Developer Advocate'],
 }
 
+async function requestJson<T>(url: string, body: unknown, init: RequestInit = {}): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(url, { method: 'POST', ...init, headers: { 'Content-Type': 'application/json', ...init.headers }, body: JSON.stringify(body) })
+  } catch (error) {
+    throw new Error(`Loop could not reach the server: ${error instanceof Error ? error.message : 'network error'}.`)
+  }
+  const text = await response.text()
+  let payload: (T & { error?: string }) | null = null
+  try {
+    payload = text ? (JSON.parse(text) as T & { error?: string }) : null
+  } catch (error) {
+    console.error(`[loop] ${url} returned a response that is not JSON`, error)
+  }
+  if (!response.ok) throw new Error(payload?.error || `The server rejected the request (${response.status} ${response.statusText}).`)
+  if (!payload) throw new Error('The server returned an empty response.')
+  return payload
+}
+
+function readStored<T>(key: string, fallback: T): T {
+  const stored = window.localStorage.getItem(key)
+  if (!stored) return fallback
+  try {
+    return JSON.parse(stored) as T
+  } catch (error) {
+    // Corrupt local state must not white-screen the app on load.
+    console.error(`[loop] ignoring unreadable ${key} in localStorage`, error)
+    window.localStorage.removeItem(key)
+    return fallback
+  }
+}
+
 function Logo() {
   return (
     <div className="logo" aria-label="Loop home">
@@ -127,23 +159,18 @@ function AuthGate({ onAuthenticated }: { onAuthenticated: (user: AuthUser, token
     setError('')
     try {
       if (mode === 'forgot') {
-        const response = await fetch('/api/auth/request-reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email }) })
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.error || 'Could not request reset.')
+        const data = await requestJson<{ resetToken?: string }>('/api/auth/request-reset', { email })
         setResetToken(data.resetToken || '')
         return
       }
       if (mode === 'reset') {
-        const response = await fetch('/api/auth/reset-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: resetToken, password }) })
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.error || 'Could not reset password.')
+        await requestJson('/api/auth/reset-password', { token: resetToken, password })
         setMode('login'); setPassword(''); setError('Password updated. Sign in with your new password.'); return
       }
-      const response = await fetch(`/api/auth/${mode}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, email, password }) })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error || 'Could not sign in.')
+      const data = await requestJson<{ user: AuthUser; token: string }>(`/api/auth/${mode}`, { username, email, password })
       onAuthenticated(data.user, data.token)
     } catch (caught) {
+      console.error('[loop] authentication request failed', caught)
       setError(caught instanceof Error ? caught.message : 'Could not sign in.')
     } finally {
       setBusy(false)
@@ -158,22 +185,26 @@ function AskLoop({ profile, reviewItems, topics }: { profile: Profile; reviewIte
   const [answer, setAnswer] = useState('')
   const [source, setSource] = useState<'local' | 'llm' | ''>('')
   const [asking, setAsking] = useState(false)
+  const [error, setError] = useState('')
 
   const ask = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!question.trim()) return
     setAsking(true)
+    setError('')
     try {
-      const response = await fetch('/api/ask-loop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, profile, reviews: reviewItems, topics }) })
-      const data = await response.json()
+      const data = await requestJson<{ answer?: string; source?: 'local' | 'llm' }>('/api/ask-loop', { question, profile, reviews: reviewItems, topics })
       setAnswer(data.answer || 'I could not find a recommendation yet.')
       setSource(data.source || 'local')
+    } catch (caught) {
+      console.error('[loop] ask-loop request failed', caught)
+      setError(caught instanceof Error ? caught.message : 'Ask Loop is unavailable right now.')
     } finally {
       setAsking(false)
     }
   }
 
-  return <section className={`ask-loop ${answer ? 'answered' : ''}`}><form onSubmit={ask}><Search size={16} /><input value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask Loop what to work on today, or how your progress is going…" aria-label="Ask Loop" /><button disabled={asking || !question.trim()}>{asking ? 'Thinking…' : 'Ask'}</button></form>{answer && <div className="ask-answer"><span className="eyebrow">Loop {source === 'llm' ? 'coach' : 'snapshot'}</span><p>{answer}</p></div>}</section>
+  return <section className={`ask-loop ${answer ? 'answered' : ''}`}><form onSubmit={ask}><Search size={16} /><input value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask Loop what to work on today, or how your progress is going…" aria-label="Ask Loop" /><button disabled={asking || !question.trim()}>{asking ? 'Thinking…' : 'Ask'}</button></form>{error && <div className="capture-error" role="alert">{error}</div>}{answer && <div className="ask-answer"><span className="eyebrow">Loop {source === 'llm' ? 'coach' : 'snapshot'}</span><p>{answer}</p></div>}</section>
 }
 
 function LoopOrb() {
@@ -280,7 +311,7 @@ function Diagnostic({ profile, onFinish }: { profile: Profile; onFinish: (scores
 
   const submitCode = () => {
     if (!testResult) return
-    const solutionScore = Math.round((testResult.passed / testResult.total) * 100)
+    const solutionScore = testResult.total > 0 ? Math.round((testResult.passed / testResult.total) * 100) : 0
     const next = [...scores, solutionScore]
     if (index === diagnosticQuestions.length - 1) {
       onFinish(next)
@@ -297,15 +328,11 @@ function Diagnostic({ profile, onFinish }: { profile: Profile; onFinish: (scores
     setRunningTests(true)
     setTestResult(null)
     try {
-      const response = await fetch('/api/run-diagnostic', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language: profile.language, problemId: index === 0 ? 'two-sum' : 'contains-duplicate', code }),
-      })
-      const result = await response.json()
+      const result = await requestJson<Partial<TestResult>>('/api/run-diagnostic', { language: profile.language, problemId: index === 0 ? 'two-sum' : 'contains-duplicate', code })
       setTestResult({ passed: result.passed ?? 0, total: result.total ?? 6, error: result.error ?? null, details: result.details ?? [] })
-    } catch {
-      setTestResult({ passed: 0, total: 6, error: 'The local runner is unavailable. Restart with npm run dev.', details: [] })
+    } catch (caught) {
+      console.error('[loop] diagnostic run failed', caught)
+      setTestResult({ passed: 0, total: 6, error: caught instanceof Error ? caught.message : 'The diagnostic runner is unavailable.', details: [] })
     } finally {
       setRunningTests(false)
     }
@@ -351,8 +378,7 @@ function Diagnostic({ profile, onFinish }: { profile: Profile; onFinish: (scores
 }
 
 function Sidebar({ active, onNavigate, dueCount = 0 }: { active: Screen; onNavigate: (screen: Screen) => void; dueCount?: number }) {
-  const storedProfile = window.localStorage.getItem('loop-profile')
-  const identity = storedProfile ? JSON.parse(storedProfile) as Profile : defaultProfile
+  const identity = readStored<Profile>('loop-profile', defaultProfile)
   return (
     <aside className="sidebar">
       <Logo />
@@ -375,7 +401,13 @@ function LoopChat({ profile, reviewItems, topics, onNavigate }: { profile: Profi
   const send = async (event: React.FormEvent) => {
     event.preventDefault(); if (!input.trim() || busy) return
     const question = input.trim(); setInput(''); setMessages((items) => [...items, { role: 'user', text: question }]); setBusy(true)
-    try { const response = await fetch('/api/ask-loop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, profile, reviews: reviewItems, topics, conversation: messages.slice(-8) }) }); const data = await response.json(); setMessages((items) => [...items, { role: 'loop', text: data.answer || 'I could not answer that yet.' }]) } finally { setBusy(false) }
+    try {
+      const data = await requestJson<{ answer?: string }>('/api/ask-loop', { question, profile, reviews: reviewItems, topics, conversation: messages.slice(-8) })
+      setMessages((items) => [...items, { role: 'loop', text: data.answer || 'I could not answer that yet.' }])
+    } catch (caught) {
+      console.error('[loop] ask-loop chat request failed', caught)
+      setMessages((items) => [...items, { role: 'loop', text: caught instanceof Error ? caught.message : 'Ask Loop is unavailable right now.' }])
+    } finally { setBusy(false) }
   }
   return <div className="app-shell"><Sidebar active="chat" onNavigate={onNavigate} dueCount={reviewItems.filter((item) => item.due === 'Today' || item.due === 'Overdue').length} /><main className="dashboard-main chat-main"><header className="page-header"><div><span className="eyebrow">Practice companion</span><h1>Ask Loop</h1><p>Ask follow-up questions about your plan, mistakes, companies, or the problem repository.</p></div></header><section className="chat-card"><div className="chat-messages">{messages.length === 0 && <p className="hint-empty">Try: “I only have 15 minutes—what should I do?” then ask “why that problem?”</p>}{messages.map((message, index) => <div key={index} className={`chat-message ${message.role}`}><span>{message.role === 'loop' ? 'LOOP' : 'YOU'}</span><p>{message.text}</p></div>)}</div><form className="chat-form" onSubmit={send}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Ask a follow-up…" /><button className="primary-button" disabled={busy}>{busy ? 'Thinking…' : 'Send'}</button></form></section></main></div>
 }
@@ -578,6 +610,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
   const [analysisMistake, setAnalysisMistake] = useState('')
   const [selectedProblemId, setSelectedProblemId] = useState(() => Number(window.localStorage.getItem('loop-focus-minutes') || 25) <= 15 ? 'two-sum' : 'course-schedule')
   const [captureError, setCaptureError] = useState('')
+  const [transcriptionError, setTranscriptionError] = useState('')
   const [stuckMoments, setStuckMoments] = useState<Array<{ at: number; source: 'student' | 'silence' }>>([])
   const [customTitle, setCustomTitle] = useState('')
   const [customUrl, setCustomUrl] = useState('')
@@ -639,11 +672,11 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
     setRunningCode(true)
     setTestResult(null)
     try {
-      const response = await fetch('/api/run-diagnostic', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language: 'Java', problemId, code }) })
-      const result = await response.json()
+      const result = await requestJson<Partial<TestResult>>('/api/run-diagnostic', { language: 'Java', problemId, code })
       setTestResult({ passed: result.passed ?? 0, total: result.total ?? 6, error: result.error ?? null, details: result.details ?? [] })
-    } catch {
-      setTestResult({ passed: 0, total: 6, error: 'The internal runner is unavailable.', details: [] })
+    } catch (caught) {
+      console.error('[loop] internal test run failed', caught)
+      setTestResult({ passed: 0, total: 6, error: caught instanceof Error ? caught.message : 'The internal runner is unavailable.', details: [] })
     } finally {
       setRunningCode(false)
     }
@@ -656,9 +689,11 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
     setHintInput('')
     setAskingHint(true)
     try {
-      const response = await fetch('/api/hint', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ problem: selectedProblem, code, testResult, messages: hintMessages }) })
-      const result = await response.json()
+      const result = await requestJson<{ answer?: string }>('/api/hint', { problem: selectedProblem, code, testResult, messages: hintMessages })
       setHintMessages((messages) => [...messages, { role: 'loop', text: result.answer || 'Trace the smallest failing example and name the invariant.' }])
+    } catch (caught) {
+      console.error('[loop] hint request failed', caught)
+      setHintMessages((messages) => [...messages, { role: 'loop', text: caught instanceof Error ? caught.message : 'The hint service is unavailable right now.' }])
     } finally {
       setAskingHint(false)
     }
@@ -693,7 +728,10 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
 
   const startSpeech = () => {
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition
-    if (!Recognition) return
+    if (!Recognition) {
+      setTranscriptionError('This browser does not support speech recognition, so your spoken reasoning will not be transcribed.')
+      return
+    }
     const speech = new Recognition()
     speech.continuous = true
     speech.interimResults = true
@@ -703,13 +741,28 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
       for (let index = 0; index < event.results.length; index += 1) words += `${event.results[index][0].transcript} `
       setTranscript(words.trim())
     }
-    speech.onerror = () => undefined
-    speech.start()
-    recognition.current = speech
+    speech.onerror = (event) => {
+      console.error('[loop] speech recognition error', event)
+      setTranscriptionError(`Speech transcription stopped${event?.error ? ` (${event.error})` : ''}. Your session still records, but the transcript may be incomplete.`)
+    }
+    try {
+      speech.start()
+      recognition.current = speech
+    } catch (error) {
+      console.error('[loop] speech recognition could not start', error)
+      setTranscriptionError('Speech transcription could not start, so your session will be scored without a transcript.')
+    }
   }
 
   const startVoiceMonitor = (stream: MediaStream) => {
-    const context = new AudioContext()
+    let context: AudioContext
+    try {
+      context = new AudioContext()
+    } catch (error) {
+      console.error('[loop] voice monitor could not start', error)
+      setTranscriptionError('Loop could not monitor your microphone, so long silences will not be flagged in this session.')
+      return
+    }
     const analyser = context.createAnalyser()
     analyser.fftSize = 512
     context.createMediaStreamSource(stream).connect(analyser)
@@ -735,6 +788,7 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
   const startRecording = async () => {
     try {
       setCaptureError('')
+      setTranscriptionError('')
       const screen = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 15 }, audio: false })
       const microphone = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false })
       const combined = new MediaStream([...screen.getVideoTracks(), ...microphone.getAudioTracks()])
@@ -750,6 +804,11 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
         const blob = new Blob(chunks.current, { type: recorder.mimeType })
         setRecordingUrl(URL.createObjectURL(blob))
       }
+      recorder.onerror = (event) => {
+        console.error('[loop] media recorder error', event)
+        setCaptureError('The screen recording stopped unexpectedly. Restart the capture to keep a replay of this session.')
+        stopRecording()
+      }
       recorder.start(1000)
       mediaRecorder.current = recorder
       sessionStartedAt.current = Date.now()
@@ -760,10 +819,14 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
       startSpeech()
       setRecording(true)
       setRunning(true)
-    } catch {
+    } catch (error) {
+      console.error('[loop] session capture could not start', error)
       displayStream.current?.getTracks().forEach((track) => track.stop())
       microphoneStream.current?.getTracks().forEach((track) => track.stop())
-      setCaptureError('Screen and microphone permission are both required for a coached session.')
+      const denied = error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'SecurityError')
+      setCaptureError(denied
+        ? 'Screen and microphone permission are both required for a coached session.'
+        : `Loop could not start the session capture: ${error instanceof Error ? error.message : 'unknown capture error'}.`)
       setRecording(false)
     }
   }
@@ -829,7 +892,8 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
               <p>{selectedProblem.prompt}</p>
               <div className="brief-actions"><a className="secondary-button" href={selectedProblem.url} target="_blank">Problem link <ExternalLink size={15} /></a></div>
               <div className="privacy-note"><Eye size={15} /><span>You choose the tab or window and approve microphone access. Loop never starts recording without this button.</span></div>
-              {captureError && <div className="capture-error">{captureError}</div>}
+              {captureError && <div className="capture-error" role="alert">{captureError}</div>}
+              {transcriptionError && <div className="capture-error" role="alert">{transcriptionError}</div>}
             </article>
 
             <article className="capture-panel">
@@ -881,25 +945,26 @@ function Practice({ onBack, onComplete, onNavigate, dueCount }: { onBack: () => 
 }
 
 export default function App() {
-  const saved = window.localStorage.getItem('loop-profile')
   const savedUsername = window.localStorage.getItem('loop-username') || undefined
-  const savedProfile: Profile = saved ? { ...defaultProfile, ...JSON.parse(saved), username: (JSON.parse(saved) as Profile).username || savedUsername } : { ...defaultProfile, username: savedUsername }
+  const saved = readStored<Profile | null>('loop-profile', null)
+  const savedProfile: Profile = saved ? { ...defaultProfile, ...saved, username: saved.username || savedUsername } : { ...defaultProfile, username: savedUsername }
   const authToken = window.localStorage.getItem('loop-auth-token')
   const [screen, setScreen] = useState<Screen>(authToken ? (saved ? 'dashboard' : 'onboarding') : 'auth')
   const [profile, setProfile] = useState<Profile>(savedProfile)
-  const [topics, setTopics] = useState<Topic[]>(() => {
-    const storedTopics = window.localStorage.getItem('loop-topics')
-    return storedTopics ? JSON.parse(storedTopics) : roadmap
-  })
-  const [reviewItems, setReviewItems] = useState<ReviewItem[]>(() => {
-    const storedReviews = window.localStorage.getItem('loop-reviews')
-    return storedReviews ? JSON.parse(storedReviews) : reviews
-  })
+  const [syncError, setSyncError] = useState('')
+  const [topics, setTopics] = useState<Topic[]>(() => readStored<Topic[]>('loop-topics', roadmap))
+  const [reviewItems, setReviewItems] = useState<ReviewItem[]>(() => readStored<ReviewItem[]>('loop-reviews', reviews))
 
   const syncAccount = (nextProfile: Profile, nextReviews = reviewItems, nextTopics = topics) => {
     const token = window.localStorage.getItem('loop-auth-token')
     if (!token) return
-    void fetch('/api/auth/sync', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ profile: nextProfile, reviews: nextReviews, topics: nextTopics }) })
+    // Progress is kept in localStorage as well, so a failed sync is reported instead of thrown away.
+    requestJson('/api/auth/sync', { profile: nextProfile, reviews: nextReviews, topics: nextTopics }, { headers: { Authorization: `Bearer ${token}` } })
+      .then(() => setSyncError(''))
+      .catch((error: unknown) => {
+        console.error('[loop] account sync failed', error)
+        setSyncError(`Your progress is saved on this device but did not reach your account: ${error instanceof Error ? error.message : 'sync failed'}`)
+      })
   }
 
   const authenticated = (user: AuthUser, token: string) => {
@@ -1031,12 +1096,18 @@ export default function App() {
     syncAccount(profile, updated, topics)
   }
 
-  if (screen === 'auth') return <AuthGate onAuthenticated={authenticated} />
-  if (screen === 'onboarding') return <Onboarding onStart={beginDiagnostic} />
-  if (screen === 'diagnostic') return <Diagnostic profile={profile} onFinish={finishDiagnostic} />
-  if (screen === 'practice') return <Practice onBack={() => setScreen('dashboard')} onComplete={completePractice} onNavigate={setScreen} dueCount={reviewItems.filter((item) => item.due === 'Today' || item.due === 'Overdue').length} />
-  if (screen === 'chat') return <LoopChat profile={profile} reviewItems={reviewItems} topics={topics} onNavigate={setScreen} />
-  if (screen === 'roadmap') return <RoadmapScreen topics={topics} reviewItems={reviewItems} onNavigate={setScreen} />
-  if (screen === 'reviews') return <ReviewQueueScreen items={reviewItems} onRate={rateReview} onNavigate={setScreen} />
-  return <Dashboard profile={profile} reviewItems={reviewItems} topics={topics} onNavigate={setScreen} onUpdateNote={updateNote} onUpdateMistake={updateMistake} onUpdateItem={updateItem} />
+  const banner = syncError
+    ? <div className="sync-banner" role="alert"><p>{syncError}</p><button onClick={() => setSyncError('')} aria-label="Dismiss sync warning"><X size={14} /></button></div>
+    : null
+
+  const current = screen === 'auth' ? <AuthGate onAuthenticated={authenticated} />
+    : screen === 'onboarding' ? <Onboarding onStart={beginDiagnostic} />
+    : screen === 'diagnostic' ? <Diagnostic profile={profile} onFinish={finishDiagnostic} />
+    : screen === 'practice' ? <Practice onBack={() => setScreen('dashboard')} onComplete={completePractice} onNavigate={setScreen} dueCount={reviewItems.filter((item) => item.due === 'Today' || item.due === 'Overdue').length} />
+    : screen === 'chat' ? <LoopChat profile={profile} reviewItems={reviewItems} topics={topics} onNavigate={setScreen} />
+    : screen === 'roadmap' ? <RoadmapScreen topics={topics} reviewItems={reviewItems} onNavigate={setScreen} />
+    : screen === 'reviews' ? <ReviewQueueScreen items={reviewItems} onRate={rateReview} onNavigate={setScreen} />
+    : <Dashboard profile={profile} reviewItems={reviewItems} topics={topics} onNavigate={setScreen} onUpdateNote={updateNote} onUpdateMistake={updateMistake} onUpdateItem={updateItem} />
+
+  return <>{banner}{current}</>
 }
