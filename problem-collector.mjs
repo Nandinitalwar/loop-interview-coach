@@ -22,6 +22,11 @@ let snapshot = {
   nextRun: null,
   candidates: [],
   sources: [],
+  lastError: null,
+}
+
+function logFailure(scope, error) {
+  console.error(`[loop] ${scope}:`, error instanceof Error ? error.stack || error.message : error)
 }
 
 function stripHtml(value = '') {
@@ -73,8 +78,11 @@ async function fetchJson(url, options = {}) {
   const timeout = setTimeout(() => controller.abort(), 12_000)
   try {
     const response = await fetch(url, { ...options, signal: controller.signal })
-    if (!response.ok) throw new Error(`${response.status} ${response.statusText}`)
+    if (!response.ok) throw new Error(`${response.status} ${response.statusText}: ${(await response.text().catch(() => '')).slice(0, 300)}`)
     return await response.json()
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw new Error(`Request to ${new URL(url).host} timed out after 12s.`)
+    throw error
   } finally {
     clearTimeout(timeout)
   }
@@ -86,6 +94,7 @@ async function source(name, collect, configured = true) {
     const items = await collect()
     return { name, status: 'connected', count: items.length, items }
   } catch (error) {
+    logFailure(`problem collector source ${name}`, error)
     return { name, status: 'error', count: 0, items: [], error: error instanceof Error ? error.message : 'Collection failed' }
   }
 }
@@ -135,10 +144,18 @@ async function persist() {
 }
 
 async function hydrate() {
+  let stored
   try {
-    snapshot = { ...snapshot, ...JSON.parse(await readFile(dataFile, 'utf8')) }
-  } catch {
-    // The first run starts with an empty local discovery index.
+    stored = await readFile(dataFile, 'utf8')
+  } catch (error) {
+    // The first run starts with an empty local discovery index; anything else is worth reporting.
+    if (error.code !== 'ENOENT') logFailure(`reading ${dataFile}`, error)
+    return
+  }
+  try {
+    snapshot = { ...snapshot, ...JSON.parse(stored) }
+  } catch (error) {
+    logFailure(`parsing ${dataFile}, starting from an empty discovery index`, error)
   }
 }
 
@@ -171,8 +188,15 @@ export async function runProblemCollector() {
       nextRun: new Date(now.getTime() + DAY_MS).toISOString(),
       candidates,
       sources: results.map(({ items: _items, ...result }) => result),
+      lastError: null,
     }
-    await persist()
+    try {
+      await persist()
+    } catch (error) {
+      // Discovery stays usable in memory even when the index cannot be written to disk.
+      logFailure(`writing ${dataFile}`, error)
+      snapshot = { ...snapshot, lastError: `Discovery results could not be saved to disk: ${error instanceof Error ? error.message : 'write failed'}` }
+    }
     return snapshot
   } finally {
     running = false
@@ -185,6 +209,14 @@ export function getProblemCollectorSnapshot() {
 
 export async function startProblemCollector() {
   await hydrate()
-  setTimeout(() => { void runProblemCollector() }, 500).unref()
-  setInterval(() => { void runProblemCollector() }, DAY_MS).unref()
+  // Scheduled runs are detached from any request, so their failures have to be handled here or they
+  // surface as unhandled rejections.
+  const scheduledRun = () => {
+    runProblemCollector().catch((error) => {
+      logFailure('scheduled problem collector run', error)
+      snapshot = { ...snapshot, lastError: error instanceof Error ? error.message : 'Discovery run failed.' }
+    })
+  }
+  setTimeout(scheduledRun, 500).unref()
+  setInterval(scheduledRun, DAY_MS).unref()
 }
