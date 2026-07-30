@@ -24,11 +24,11 @@ let snapshot = {
   sources: [],
 }
 
-function stripHtml(value = '') {
+export function stripHtml(value = '') {
   return value.replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim()
 }
 
-function canonicalUrl(value) {
+export function canonicalUrl(value) {
   try {
     const url = new URL(value)
     url.hash = ''
@@ -41,14 +41,14 @@ function canonicalUrl(value) {
   }
 }
 
-function detectCompanies(text) {
+export function detectCompanies(text) {
   const lower = text.toLowerCase()
   return Object.entries(companyAliases)
     .filter(([, aliases]) => aliases.some((alias) => new RegExp(`\\b${alias}\\b`, 'i').test(lower)))
     .map(([company]) => company)
 }
 
-function candidate({ source, title, url, snippet = '', publishedAt = null }) {
+export function candidate({ source, title, url, snippet = '', publishedAt = null }) {
   const cleanTitle = stripHtml(title).slice(0, 220)
   const cleanSnippet = stripHtml(snippet).slice(0, 500)
   const combined = `${cleanTitle} ${cleanSnippet}`
